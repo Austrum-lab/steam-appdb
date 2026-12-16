@@ -1,1 +1,3 @@
-steam[client]==1.4.4
+# ValvePython/steam 1.4.4 speaks only the legacy TCP CM protocol, which no
+# longer accepts anonymous logons; this fork adds the WebSocket transport.
+steam[client] @ git+https://github.com/SolsticeGameStudios/steam@1373e885f26bb636225443787f54d4082283e5f3

@@ -1,24 +1,33 @@
-# Incremental update of the Steam app-id database (anonymous PICS),
-# every 7 hours.
+# Keeps the Steam app-id database fresh over anonymous PICS: an incremental
+# update every 2 hours (PICS change history only reaches a few hours back,
+# so this must not get sparser) plus a daily rescan of the top of the id
+# space for new releases the changes feed misses.
 name: Update Steam app database
 
 on:
   schedule:
     - cron: "17 */2 * * *"
+    - cron: "41 4 * * *"
   workflow_dispatch:
     inputs:
-      scan_to:
-        description: "Backfill scan: 'auto' or an explicit id ceiling"
-        required: false
-        default: ""
+      mode:
+        description: "incremental | tail (rescan the last 1M ids) | full (rebuild from id 1, ~30 min)"
+        type: choice
+        options: [incremental, tail, full]
+        default: incremental
 
 permissions:
   contents: write
+  issues: write
+
+concurrency:
+  group: update-appdb
+  cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,17 +35,36 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - name: Dump app list (anonymous PICS, no keys)
+        env:
+          MODE: ${{ github.event.schedule == '41 4 * * *' && 'tail' || inputs.mode || 'incremental' }}
         run: |
-          EXTRA=""
-          if [ -n "${{ github.event.inputs.scan_to }}" ]; then
-            EXTRA="--scan-to ${{ github.event.inputs.scan_to }}"
-          fi
-          python dump_applist.py --data-dir data $EXTRA
+          case "$MODE" in
+            full) ARGS="--scan-to auto --scan-from 1"; LIMIT=80m ;;
+            tail) ARGS="--rescan-tail 1000000"; LIMIT=30m ;;
+            *)    ARGS=""; LIMIT=15m ;;
+          esac
+          echo "mode: $MODE"
+          timeout "$LIMIT" python dump_applist.py --data-dir data $ARGS
+          python verify.py
       - name: Commit and push if changed
+        if: github.ref == 'refs/heads/master'
         run: |
           git config user.name "applist-bot"
           git config user.email "actions@github.com"
           git add data/
           git diff --cached --quiet && exit 0
           git commit -m "chore: update app database $(date -u +%Y-%m-%d)"
+          git pull --rebase
           git push
+      - name: Open an issue on failure
+        if: failure() && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Update pipeline is failing"
+          OPEN=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq length)
+          if [ "$OPEN" = "0" ]; then
+            gh issue create --title "$TITLE" --body "Run $RUN_URL failed. If the log says the changenumber is older than the PICS change history, run the workflow manually with mode \`full\`. Further failures are not reported until this issue is closed."
+          fi

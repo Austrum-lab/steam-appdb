@@ -11,16 +11,22 @@ ISteamApps/GetAppList and its replacement (IStoreService, key-gated) exposes
 no tools, so no public database carries dedicated servers released after
 mid-2023.
 
+Steam no longer accepts anonymous logons over the legacy TCP CM protocol, so
+this connects over WebSocket via the SolsticeGameStudios fork of
+ValvePython/steam (see requirements.txt).
+
 Files under --data-dir:
     all.json      [{appid, name, type}]      — master, source of truth
     <type>.json   [{appid, name}]            — one per product type
     applist.json  {"applist":{"apps":[...]}} — game+tool+application combined
     meta.json     {changenumber, scanned_to} — incremental-update state
 
-Bootstrap (one-time, takes hours — scans the whole id space):
-    python dump_applist.py --scan-to 5200000
-Daily incremental (fast — only apps changed since the last run):
+Bootstrap / full rebuild (~30 min — scans the whole id space):
+    python dump_applist.py --scan-to auto --scan-from 1
+Incremental (seconds — only apps changed since the last run):
     python dump_applist.py
+Tail rescan (minutes — catches new releases the changes feed misses):
+    python dump_applist.py --rescan-tail 1000000
 """
 
 import argparse
@@ -29,8 +35,13 @@ import sys
 import time
 from pathlib import Path
 
+import gevent
 from steam.client import SteamClient
+from steam.core.cm import CMClient
+from steam.core.connection import Connection, WebsocketConnection
 from steam.enums import EResult
+from wsproto import events as wsevents
+from wsproto.connection import ConnectionState
 
 # The subset steamcmd can install; what gamefetcher's combined file carries.
 # Dedicated servers appear as both "game" (Rust DS) and "tool" (Palworld DS).
@@ -40,6 +51,34 @@ INSTALLABLE_TYPES = {"game", "tool", "application"}
 # are nearly free, the pause dominates politeness.
 BATCH = 5000
 BATCH_PAUSE = 0.5
+PICS_TIMEOUT = 60
+# After ~150 batches a CM session starts answering PICS with bare ids and no
+# app data, indistinguishable from an empty id range. Every request carries
+# an app that always exists; if it comes back without a name, the answer is
+# bogus and the batch is retried on another CM.
+CANARY_APPID = 730
+BATCH_RETRIES = 5
+LOGIN_ATTEMPTS = 10
+LOGIN_BACKOFF_MAX = 30
+WS_CLOSE_TIMEOUT = 5
+CHECKPOINT = 100_000
+
+
+def _ws_disconnect(self):
+    # The fork waits forever for the closing handshake; CMs often just drop
+    # the TCP connection instead.
+    self.event_wsdisconnected.clear()
+    if self.ws.state == ConnectionState.OPEN:
+        try:
+            self.socket.sendall(self.ws.send(wsevents.CloseConnection(code=1000)))
+            self.socket.shutdown(2)
+        except OSError:
+            pass
+        self.event_wsdisconnected.wait(timeout=WS_CLOSE_TIMEOUT)
+    Connection.disconnect(self)
+
+
+WebsocketConnection.disconnect = _ws_disconnect
 
 
 def load_json(path: Path, default):
@@ -55,20 +94,63 @@ def save_json(path: Path, obj) -> None:
     tmp.replace(path)
 
 
+def login(client: SteamClient) -> bool:
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        result = client.anonymous_login()
+        if result == EResult.OK:
+            return True
+        print(f"anonymous login failed on {client.current_server_addr}: {result!r} "
+              f"(attempt {attempt}), retrying", file=sys.stderr)
+        time.sleep(min(5 * attempt, LOGIN_BACKOFF_MAX))
+    return False
+
+
+def reconnect(client: SteamClient) -> None:
+    if client.current_server_addr:
+        client.cm_servers.mark_bad(client.current_server_addr)
+    client.disconnect()
+    # The fork's connection object cannot be reused after a close.
+    client.connection = WebsocketConnection()
+    if not login(client):
+        raise RuntimeError("anonymous login failed after reconnect")
+
+
+def fetch(client: SteamClient, chunk: list[int]) -> dict:
+    for _ in range(BATCH_RETRIES):
+        try:
+            info = client.get_product_info(apps=chunk + [CANARY_APPID],
+                                           timeout=PICS_TIMEOUT) or {}
+        except (Exception, gevent.Timeout) as e:
+            print(f"  product info failed on {client.current_server_addr}: {e!r}, "
+                  "switching server", file=sys.stderr)
+        else:
+            apps = info.get("apps") or {}
+            canary = apps.get(CANARY_APPID) or {}
+            if (canary.get("common") or {}).get("name"):
+                return apps
+            print(f"  bogus product info from {client.current_server_addr} "
+                  f"({len(apps)} bare apps), switching server", file=sys.stderr)
+        reconnect(client)
+    raise RuntimeError(f"no valid product info for ids {chunk[0]}..{chunk[-1]}")
+
+
 def probe(client: SteamClient, ids: list[int], apps: dict[int, dict]) -> int:
     """Fetch product info for ids in batches; record every named app with
     its product type. Returns how many apps the probed range contained."""
     found = 0
+    wanted = set(ids)
     for i in range(0, len(ids), BATCH):
         chunk = ids[i : i + BATCH]
-        info = client.get_product_info(apps=chunk) or {}
-        for appid, data in (info.get("apps") or {}).items():
+        for appid, data in fetch(client, chunk).items():
+            appid = int(appid)
+            if appid not in wanted:
+                continue
             common = data.get("common") or {}
             name = common.get("name")
             if not name:
                 continue
             app_type = (common.get("type") or "unknown").lower()
-            apps[int(appid)] = {"name": name, "type": app_type}
+            apps[appid] = {"name": name, "type": app_type}
             found += 1
         done = min(i + BATCH, len(ids))
         if done % 100000 < BATCH or done == len(ids):
@@ -97,7 +179,8 @@ def write_outputs(data_dir: Path, apps: dict[int, dict]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data-dir", type=Path, default=Path("data"))
     ap.add_argument("--scan-to", default="0",
                     help="bootstrap/backfill scan of the id space: 'auto' to scan until the "
@@ -105,6 +188,10 @@ def main() -> int:
                          "integer ceiling")
     ap.add_argument("--scan-from", type=int, default=0,
                     help="override scan start (default: continue after the stored ceiling)")
+    ap.add_argument("--rescan-tail", type=int, default=0, metavar="N",
+                    help="re-probe the last N ids below the stored ceiling and continue "
+                         "until the ids run out; catches apps that went public without "
+                         "showing up in the changes feed")
     args = ap.parse_args()
 
     apps: dict[int, dict] = {
@@ -113,27 +200,37 @@ def main() -> int:
     }
     meta = load_json(args.data_dir / "meta.json", {"changenumber": 0, "scanned_to": 0})
 
-    client = SteamClient()
-    for attempt in range(1, 6):
-        if client.anonymous_login() == EResult.OK:
-            break
-        print(f"anonymous login failed (attempt {attempt}), retrying", file=sys.stderr)
-        time.sleep(5 * attempt)
+    if args.rescan_tail:
+        auto, ceiling = True, 100_000_000
+        start = max(1, meta["scanned_to"] - args.rescan_tail + 1)
     else:
-        print("anonymous login failed after 5 attempts", file=sys.stderr)
+        # 'auto' keeps scanning until two consecutive checkpoints (200k ids)
+        # contain nothing — i.e. past the end of the assigned id space (a
+        # hard 100M backstop guards against the heuristic ever misfiring).
+        auto = args.scan_to == "auto"
+        ceiling = 100_000_000 if auto else int(args.scan_to)
+        start = args.scan_from or meta["scanned_to"] + 1
+    full_scan = bool(ceiling) and start == 1
+
+    client = SteamClient(protocol=CMClient.PROTOCOL_WEBSOCKET)
+    if not login(client):
+        print(f"anonymous login failed after {LOGIN_ATTEMPTS} attempts", file=sys.stderr)
         return 1
 
     try:
         # Incremental pass: everything that changed since the last run.
-        # App creation also emits a PICS change, so new releases are covered
-        # once a baseline changenumber exists.
         if meta["changenumber"]:
             changes = client.get_changes_since(
                 meta["changenumber"], app_changes=True, package_changes=False)
+            if changes.force_full_app_update and not full_scan:
+                # The changes feed only reaches a few hours back; past that
+                # Steam returns nothing, and storing the new changenumber
+                # would silently drop every change in the gap.
+                print(f"error: changenumber {meta['changenumber']} is older than the PICS "
+                      "change history — rebuild with: --scan-to auto --scan-from 1",
+                      file=sys.stderr)
+                return 1
             changed = [c.appid for c in (changes.app_changes or [])]
-            if getattr(changes, "force_full_app_update", False):
-                print("warning: changenumber too old, PICS demands a full "
-                      "update — re-run with --scan-to to rebuild", file=sys.stderr)
             print(f"incremental: {len(changed)} changed apps since "
                   f"{meta['changenumber']}", file=sys.stderr)
             probe(client, changed, apps)
@@ -145,17 +242,10 @@ def main() -> int:
                 1, app_changes=True, package_changes=False).current_change_number
             print(f"baseline changenumber: {meta['changenumber']}", file=sys.stderr)
 
-        # Bootstrap / backfill scan of the raw id space. Progress is
-        # checkpointed every CHECKPOINT ids: if the run dies, re-running with
-        # the same arguments resumes right after the last checkpoint.
-        # 'auto' keeps scanning until two consecutive checkpoints (200k ids)
-        # contain nothing — i.e. past the end of the assigned id space (a
-        # hard 100M backstop guards against the heuristic ever misfiring).
-        CHECKPOINT = 100_000
-        auto = args.scan_to == "auto"
-        ceiling = 100_000_000 if auto else int(args.scan_to)
+        # Id-space scan, checkpointed every CHECKPOINT ids. Without
+        # --scan-from a re-run continues after the stored ceiling; with it,
+        # the scan starts over from that id.
         if ceiling:
-            start = args.scan_from or meta["scanned_to"] + 1
             print(f"scanning ids from {start}"
                   + (" until they run out" if auto else f" to {ceiling}"), file=sys.stderr)
             empty_streak = 0

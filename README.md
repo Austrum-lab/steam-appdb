@@ -14,8 +14,8 @@ that data public and fresh.
 
 ## How it updates
 
-`.github/workflows/update.yml` runs the pipeline **every 2 hours** (cron
-`17 */2 * * *`), plus a daily tail rescan (cron `41 4 * * *`) and manual
+`.github/workflows/update.yml` runs the pipeline **every hour** (cron
+`17 * * * *`), plus a daily tail rescan (cron `41 4 * * *`) and manual
 `workflow_dispatch`:
 
 1. checkout + `pip install -r requirements.txt`;
@@ -38,9 +38,10 @@ Manual runs pick a `mode`: `incremental`, `tail`, or `full` (rebuild from id
 A failing run on `master` opens an issue (one at a time, until it is closed).
 
 PICS keeps only a few hours of change history (~6–7k changenumbers, roughly
-3–4 hours). If updates stop for longer, the stored changenumber falls out of
-that window and the incremental run fails on purpose instead of silently
-skipping the gap. Recover with a manual run in `full` mode.
+3–4 hours), and GitHub regularly skips scheduled runs for longer than that.
+When the stored changenumber has fallen out of the window, the run rebuilds
+the database from id 1 instead (~30 minutes) rather than silently skipping
+the gap.
 
 ### Transport
 
@@ -59,7 +60,7 @@ that cannot be reused after a close.
 dump_applist.py               the dumper (anonymous PICS, incremental)
 verify.py                     sanity checks for a bootstrapped data/
 requirements.txt
-.github/workflows/update.yml  the update pipeline (every 2 hours)
+.github/workflows/update.yml  the update pipeline (hourly)
 data/                         generated:
   all.json                    [{appid, name, type}] — master list
   game.json, tool.json, dlc.json, application.json,

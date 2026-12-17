@@ -23,7 +23,8 @@ Files under --data-dir:
 
 Bootstrap / full rebuild (~30 min — scans the whole id space):
     python dump_applist.py --scan-to auto --scan-from 1
-Incremental (seconds — only apps changed since the last run):
+Incremental (seconds — only apps changed since the last run; falls back to a
+full rebuild when the last run is older than the PICS change history):
     python dump_applist.py
 Tail rescan (minutes — catches new releases the changes feed misses):
     python dump_applist.py --rescan-tail 1000000
@@ -223,13 +224,13 @@ def main() -> int:
             changes = client.get_changes_since(
                 meta["changenumber"], app_changes=True, package_changes=False)
             if changes.force_full_app_update and not full_scan:
-                # The changes feed only reaches a few hours back; past that
-                # Steam returns nothing, and storing the new changenumber
-                # would silently drop every change in the gap.
-                print(f"error: changenumber {meta['changenumber']} is older than the PICS "
-                      "change history — rebuild with: --scan-to auto --scan-from 1",
-                      file=sys.stderr)
-                return 1
+                # The changes feed only reaches a few hours back and GitHub
+                # cron often skips runs for longer than that; storing the new
+                # changenumber without a rescan would drop every change in
+                # the gap.
+                print(f"changenumber {meta['changenumber']} is older than the PICS "
+                      "change history, rescanning the whole id space", file=sys.stderr)
+                auto, ceiling, start = True, 100_000_000, 1
             changed = [c.appid for c in (changes.app_changes or [])]
             print(f"incremental: {len(changed)} changed apps since "
                   f"{meta['changenumber']}", file=sys.stderr)

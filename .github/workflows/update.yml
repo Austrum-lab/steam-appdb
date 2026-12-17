@@ -1,12 +1,13 @@
 # Keeps the Steam app-id database fresh over anonymous PICS: an incremental
-# update every 2 hours (PICS change history only reaches a few hours back,
-# so this must not get sparser) plus a daily rescan of the top of the id
-# space for new releases the changes feed misses.
+# update every hour plus a daily rescan of the top of the id space for new
+# releases the changes feed misses. GitHub often skips scheduled runs for
+# longer than the PICS change history (a few hours); the dumper then rebuilds
+# from id 1, so every mode needs the long time limit.
 name: Update Steam app database
 
 on:
   schedule:
-    - cron: "17 */2 * * *"
+    - cron: "17 * * * *"
     - cron: "41 4 * * *"
   workflow_dispatch:
     inputs:
@@ -39,12 +40,12 @@ jobs:
           MODE: ${{ github.event.schedule == '41 4 * * *' && 'tail' || inputs.mode || 'incremental' }}
         run: |
           case "$MODE" in
-            full) ARGS="--scan-to auto --scan-from 1"; LIMIT=80m ;;
-            tail) ARGS="--rescan-tail 1000000"; LIMIT=30m ;;
-            *)    ARGS=""; LIMIT=15m ;;
+            full) ARGS="--scan-to auto --scan-from 1" ;;
+            tail) ARGS="--rescan-tail 1000000" ;;
+            *)    ARGS="" ;;
           esac
           echo "mode: $MODE"
-          timeout "$LIMIT" python dump_applist.py --data-dir data $ARGS
+          timeout 80m python dump_applist.py --data-dir data $ARGS
           python verify.py
       - name: Commit and push if changed
         if: github.ref == 'refs/heads/master'
@@ -66,5 +67,5 @@ jobs:
           TITLE="Update pipeline is failing"
           OPEN=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq length)
           if [ "$OPEN" = "0" ]; then
-            gh issue create --title "$TITLE" --body "Run $RUN_URL failed. If the log says the changenumber is older than the PICS change history, run the workflow manually with mode \`full\`. Further failures are not reported until this issue is closed."
+            gh issue create --title "$TITLE" --body "Run $RUN_URL failed. Further failures are not reported until this issue is closed."
           fi
